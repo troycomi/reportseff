@@ -2,11 +2,18 @@
 
 import datetime
 import subprocess
+from collections.abc import Generator
+from unittest.mock import MagicMock
 
 import pytest
 from pytest_mock import MockerFixture
 
-from reportseff.db_inquirer import SacctInquirer
+import reportseff.db_inquirer as _dbi_mod
+from reportseff.db_inquirer import (
+    SacctInquirer,
+    _check_jobstats_available,
+    augment_with_jobstats,
+)
 
 STANDARD_ARGS = ["sacct", "--parsable", "-n", "--delimiter=^|^"]
 
@@ -894,3 +901,295 @@ def test_sacct_newline_jobs_issue_63(
     debug: list[str] = []
     sacct.get_db_output(["c1", "c2"], ["j1", "j2", "j3"], debug.append)
     assert debug[0] == ("c1 \\n j1^|^c2j1^|^\nc1j2^|^c2j2^|^\nc1j3^|^c2j3^|^\n")
+
+
+# ---------------------------------------------------------------------------
+# Tests for _check_jobstats_available
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=False)
+def reset_jobstats_cache() -> Generator[None, None, None]:
+    """Reset the module-level availability cache before and after each test."""
+    _dbi_mod._JOBSTATS_AVAILABLE = None
+    yield
+    _dbi_mod._JOBSTATS_AVAILABLE = None
+
+
+@pytest.mark.usefixtures("reset_jobstats_cache")
+def test_check_jobstats_not_on_path(mocker: MockerFixture) -> None:
+    """Return False when jobstats is not found on PATH."""
+    mocker.patch("reportseff.db_inquirer.shutil.which", return_value=None)
+    assert _check_jobstats_available() is False
+
+
+@pytest.mark.usefixtures("reset_jobstats_cache")
+def test_check_jobstats_found_with_base64_flag(mocker: MockerFixture) -> None:
+    """Return True when jobstats help text includes -b / --base64."""
+    mocker.patch(
+        "reportseff.db_inquirer.shutil.which", return_value="/usr/bin/jobstats"
+    )
+    mock_result = mocker.MagicMock()
+    mock_result.stdout = "usage: jobstats [-h] [-j] [-b] [--base64] jobid\n"
+    mocker.patch("reportseff.db_inquirer.subprocess.run", return_value=mock_result)
+    assert _check_jobstats_available() is True
+
+
+@pytest.mark.usefixtures("reset_jobstats_cache")
+def test_check_jobstats_found_without_base64_flag(mocker: MockerFixture) -> None:
+    """Return False when jobstats exists but help text lacks -b / --base64."""
+    mocker.patch(
+        "reportseff.db_inquirer.shutil.which", return_value="/usr/bin/jobstats"
+    )
+    mock_result = mocker.MagicMock()
+    mock_result.stdout = "usage: jobstats [-h] [-j] jobid\n"
+    mocker.patch("reportseff.db_inquirer.subprocess.run", return_value=mock_result)
+    assert _check_jobstats_available() is False
+
+
+@pytest.mark.usefixtures("reset_jobstats_cache")
+def test_check_jobstats_subprocess_exception(mocker: MockerFixture) -> None:
+    """Return False when the jobstats subprocess itself raises."""
+    mocker.patch(
+        "reportseff.db_inquirer.shutil.which", return_value="/usr/bin/jobstats"
+    )
+    mocker.patch(
+        "reportseff.db_inquirer.subprocess.run", side_effect=OSError("exec failed")
+    )
+    assert _check_jobstats_available() is False
+
+
+@pytest.mark.usefixtures("reset_jobstats_cache")
+def test_check_jobstats_result_is_cached(mocker: MockerFixture) -> None:
+    """Availability check is cached; subprocess is only called once."""
+    mocker.patch(
+        "reportseff.db_inquirer.shutil.which", return_value="/usr/bin/jobstats"
+    )
+    mock_result = mocker.MagicMock()
+    mock_result.stdout = "usage: jobstats [-b] jobid\n"
+    mock_sub = mocker.patch(
+        "reportseff.db_inquirer.subprocess.run", return_value=mock_result
+    )
+    _check_jobstats_available()
+    _check_jobstats_available()
+    # subprocess.run should only have been called once (for the -h check)
+    assert mock_sub.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# Tests for augment_with_jobstats
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def _mock_jobstats_path(mocker: MockerFixture) -> None:
+    mocker.patch(
+        "reportseff.db_inquirer.shutil.which", return_value="/usr/bin/jobstats"
+    )
+
+
+def _make_row(
+    jobid: str,
+    jobidraw: str,
+    admin_comment: str = "",
+) -> dict[str, str]:
+    return {"JobID": jobid, "JobIDRaw": jobidraw, "AdminComment": admin_comment}
+
+
+def test_augment_jobstats_not_on_path(mocker: MockerFixture) -> None:
+    """Return rows unchanged when jobstats disappears before augmentation."""
+    mocker.patch("reportseff.db_inquirer.shutil.which", return_value=None)
+    mock_sub = mocker.patch("reportseff.db_inquirer.subprocess.run")
+    rows = [_make_row("654", "654")]
+
+    result = augment_with_jobstats(rows)
+
+    assert result == rows
+    mock_sub.assert_not_called()
+
+
+@pytest.mark.usefixtures("_mock_jobstats_path")
+def test_augment_no_missing_rows(mocker: MockerFixture) -> None:
+    """Rows that already have AdminComment are not passed to jobstats."""
+    mock_sub = mocker.patch("reportseff.db_inquirer.subprocess.run")
+    rows = [_make_row("123", "123", "JS1:abc123def456ghi7")]
+    result = augment_with_jobstats(rows)
+    assert result[0]["AdminComment"] == "JS1:abc123def456ghi7"
+    mock_sub.assert_not_called()
+
+
+@pytest.mark.usefixtures("_mock_jobstats_path")
+def test_augment_injects_valid_payload(mocker: MockerFixture) -> None:
+    """Valid base64 lines are prefixed with JS1: and injected."""
+    fake_b64 = "YWJjZGVmZ2hpamtsbW5vcA=="  # arbitrary valid base64
+    mock_result = mocker.MagicMock()
+    mock_result.stdout = fake_b64 + "\n"
+    mock_result.returncode = 0
+    mocker.patch("reportseff.db_inquirer.subprocess.run", return_value=mock_result)
+
+    rows = [_make_row("456", "456")]
+    result = augment_with_jobstats(rows)
+    assert result[0]["AdminComment"] == f"JS1:{fake_b64}"
+
+
+@pytest.mark.usefixtures("_mock_jobstats_path")
+def test_augment_skips_none_sentinel(mocker: MockerFixture) -> None:
+    """Lines equal to 'None' (no Prometheus data) are silently skipped."""
+    mock_result = mocker.MagicMock()
+    mock_result.stdout = "None\n"
+    mock_result.returncode = 0
+    mocker.patch("reportseff.db_inquirer.subprocess.run", return_value=mock_result)
+
+    rows = [_make_row("789", "789")]
+    result = augment_with_jobstats(rows)
+    assert result[0]["AdminComment"] == ""
+
+
+@pytest.mark.usefixtures("_mock_jobstats_path")
+def test_augment_skips_short_sentinel(mocker: MockerFixture) -> None:
+    """Lines equal to 'Short' (job too brief) are silently skipped."""
+    mock_result = mocker.MagicMock()
+    mock_result.stdout = "Short\n"
+    mock_result.returncode = 0
+    mocker.patch("reportseff.db_inquirer.subprocess.run", return_value=mock_result)
+
+    rows = [_make_row("321", "321")]
+    result = augment_with_jobstats(rows)
+    assert result[0]["AdminComment"] == ""
+
+
+def _jobstats_result(mocker: MockerFixture, stdout: str, returncode: int) -> MagicMock:
+    result: MagicMock = mocker.MagicMock()
+    result.stdout = stdout
+    result.returncode = returncode
+    return result
+
+
+@pytest.mark.usefixtures("_mock_jobstats_path")
+def test_augment_retries_after_failed_job(mocker: MockerFixture) -> None:
+    """A job jobstats cannot look up is skipped and the remainder retried."""
+    mock_sub = mocker.patch(
+        "reportseff.db_inquirer.subprocess.run",
+        side_effect=[
+            _jobstats_result(mocker, "YQ==\n", 1),  # job 1 ok, job 2 aborts
+            _jobstats_result(mocker, "Yw==\nZA==\n", 0),  # jobs 3 and 4
+        ],
+    )
+
+    rows = [_make_row(str(i), str(i)) for i in range(1, 5)]
+    debug_messages: list[str] = []
+    result = augment_with_jobstats(rows, debug_cmd=debug_messages.append)
+
+    assert [r["AdminComment"] for r in result] == [
+        "JS1:YQ==",
+        "",
+        "JS1:Yw==",
+        "JS1:ZA==",
+    ]
+    assert mock_sub.call_args_list[1][0][0] == ["/usr/bin/jobstats", "3", "4", "-b"]
+    assert any("lookup failed for job 2" in m for m in debug_messages)
+
+
+@pytest.mark.usefixtures("_mock_jobstats_path")
+def test_augment_failure_on_first_and_last_job(mocker: MockerFixture) -> None:
+    """Failures at either end of the batch do not lose or misalign results."""
+    mock_sub = mocker.patch(
+        "reportseff.db_inquirer.subprocess.run",
+        side_effect=[
+            _jobstats_result(mocker, "", 1),  # job 1 aborts immediately
+            _jobstats_result(mocker, "Yg==\n", 1),  # job 2 ok, job 3 aborts
+        ],
+    )
+
+    rows = [_make_row(str(i), str(i)) for i in range(1, 4)]
+    result = augment_with_jobstats(rows)
+
+    assert [r["AdminComment"] for r in result] == ["", "JS1:Yg==", ""]
+    assert mock_sub.call_count == 2
+
+
+@pytest.mark.usefixtures("_mock_jobstats_path")
+def test_augment_retry_subprocess_exception(mocker: MockerFixture) -> None:
+    """An exception during a retry keeps what was already recovered."""
+    mocker.patch(
+        "reportseff.db_inquirer.subprocess.run",
+        side_effect=[_jobstats_result(mocker, "YQ==\n", 1), OSError("gone")],
+    )
+
+    rows = [_make_row(str(i), str(i)) for i in range(1, 4)]
+    result = augment_with_jobstats(rows)
+
+    assert [r["AdminComment"] for r in result] == ["JS1:YQ==", "", ""]
+
+
+@pytest.mark.usefixtures("_mock_jobstats_path")
+def test_augment_skips_pending_jobs(mocker: MockerFixture) -> None:
+    """PENDING jobs are never sent to jobstats."""
+    mock_sub = mocker.patch(
+        "reportseff.db_inquirer.subprocess.run",
+        return_value=_jobstats_result(mocker, "YQ==\n", 0),
+    )
+
+    pending = {**_make_row("1", "1"), "State": "PENDING"}
+    running = {**_make_row("2", "2"), "State": "RUNNING"}
+    result = augment_with_jobstats([pending, running])
+
+    assert result[0]["AdminComment"] == ""
+    assert result[1]["AdminComment"] == "JS1:YQ=="
+    assert mock_sub.call_args[0][0] == ["/usr/bin/jobstats", "2", "-b"]
+
+
+@pytest.mark.usefixtures("_mock_jobstats_path")
+def test_augment_skips_substep_rows(mocker: MockerFixture) -> None:
+    """Rows with a '.' in JobID (.batch, .extern) are never sent to jobstats."""
+    mock_sub = mocker.patch("reportseff.db_inquirer.subprocess.run")
+    rows = [_make_row("123.batch", "123", "")]
+    augment_with_jobstats(rows)
+    mock_sub.assert_not_called()
+
+
+@pytest.mark.usefixtures("_mock_jobstats_path")
+def test_augment_subprocess_exception(mocker: MockerFixture) -> None:
+    """If the subprocess itself raises, rows are returned unchanged."""
+    mocker.patch(
+        "reportseff.db_inquirer.subprocess.run", side_effect=OSError("exec failed")
+    )
+    rows = [_make_row("555", "555")]
+    result = augment_with_jobstats(rows)
+    assert result[0]["AdminComment"] == ""
+
+
+@pytest.mark.usefixtures("_mock_jobstats_path")
+def test_augment_batch_array_job(mocker: MockerFixture) -> None:
+    """All array task rows are batched into a single subprocess call."""
+    b64_1 = "cGF5bG9hZDE="
+    b64_2 = "cGF5bG9hZDI="
+    mock_result = mocker.MagicMock()
+    mock_result.stdout = f"{b64_1}\n{b64_2}\n"
+    mock_result.returncode = 0
+    mock_sub = mocker.patch(
+        "reportseff.db_inquirer.subprocess.run", return_value=mock_result
+    )
+
+    rows = [_make_row("100_1", "9001"), _make_row("100_2", "9002")]
+    result = augment_with_jobstats(rows)
+
+    assert result[0]["AdminComment"] == f"JS1:{b64_1}"
+    assert result[1]["AdminComment"] == f"JS1:{b64_2}"
+    # only one subprocess call with both raw IDs
+    assert mock_sub.call_count == 1
+    call_args = mock_sub.call_args[0][0]
+    assert "9001" in call_args
+    assert "9002" in call_args
+
+
+@pytest.mark.usefixtures("_mock_jobstats_path")
+def test_augment_debug_message(mocker: MockerFixture) -> None:
+    """debug_cmd is called with an informational message when rows are missing."""
+    mock_result = mocker.MagicMock()
+    mock_result.stdout = "None\n"
+    mock_result.returncode = 0
+    mocker.patch("reportseff.db_inquirer.subprocess.run", return_value=mock_result)
+
+    debug_messages: list[str] = []
+    rows = [_make_row("42", "42")]
+    augment_with_jobstats(rows, debug_cmd=debug_messages.append)
+    assert any("jobstats fallback" in m for m in debug_messages)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import re
 import shlex
+import shutil
 import subprocess
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
@@ -13,6 +14,180 @@ import click
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+# Fallback mechanism for GPU metrics recovery.
+# Jobstats is migrating GPU metrics storage from Slurm AdminComment to Prometheus.
+# See: https://github.com/PrincetonUniversity/jobstats/pull/55
+# When the optional mirror_to_admin_comment config flag is not enabled,
+# reportseff can recover GPU metrics from jobstats via the -b flag.
+# This allows continued GPU efficiency reporting even if AdminComment is unavailable.
+
+# Minimum length for a valid AdminComment payload (mirrors job.ADMIN_COMMENT_MIN_LENGTH)
+_ADMIN_COMMENT_MIN_LENGTH = 10
+
+# Module-level cache so the availability check runs at most once per process.
+_JOBSTATS_AVAILABLE: bool | None = None
+
+
+def _check_jobstats_available() -> bool:
+    """Return True if `jobstats -b` is usable on the current PATH.
+
+    The result is cached after the first call so subsequent invocations are
+    free.
+
+    Returns:
+        True when `jobstats` is found on PATH **and** its help text confirms
+        the ``-b`` / ``--base64`` flag is present.
+    """
+    global _JOBSTATS_AVAILABLE  # noqa: PLW0603
+    if _JOBSTATS_AVAILABLE is not None:
+        return _JOBSTATS_AVAILABLE
+
+    jobstats_path = shutil.which("jobstats")
+    if jobstats_path is None:
+        _JOBSTATS_AVAILABLE = False
+        return False
+
+    try:
+        result = subprocess.run(  # noqa: S603
+            [jobstats_path, "-h"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf8",
+            timeout=10,
+            check=False,
+        )
+        help_text = result.stdout
+    except Exception:  # noqa: BLE001
+        _JOBSTATS_AVAILABLE = False
+        return False
+
+    _JOBSTATS_AVAILABLE = "--base64" in help_text or "-b" in help_text
+    return _JOBSTATS_AVAILABLE
+
+
+def _rows_missing_admin_comment(
+    rows: list[dict[str, str]],
+) -> list[tuple[int, str]]:
+    """Select the rows to look up with jobstats.
+
+    Skips .batch/.extern sub-steps (JobIDRaw is empty or equals the parent),
+    PENDING jobs (jobstats has nothing to report and aborts on them) and rows
+    already having data.
+
+    Args:
+        rows: sacct rows as returned by :meth:`SacctInquirer.get_db_output`.
+
+    Returns:
+        ``(row index, JobIDRaw)`` pairs, in row order.
+    """
+    return [
+        (i, row["JobIDRaw"])
+        for i, row in enumerate(rows)
+        if len(row.get("AdminComment", "")) <= _ADMIN_COMMENT_MIN_LENGTH
+        and row.get("JobIDRaw", "")
+        and "." not in row.get("JobID", "")
+        and not row.get("State", "").startswith("PENDING")
+    ]
+
+
+def _apply_jobstats_output(
+    rows: list[dict[str, str]],
+    missing: list[tuple[int, str]],
+    stdout: str,
+) -> int:
+    """Store the payloads printed by one `jobstats -b` call into ``rows``.
+
+    Output lines map positionally to the *first K* ids of ``missing``.
+    The jobstats sentinel values ``None`` and ``Short`` are not stored.
+
+    Args:
+        rows: sacct rows, updated in-place.
+        missing: the ``(row index, JobIDRaw)`` pairs passed to jobstats.
+        stdout: the standard output of the jobstats call.
+
+    Returns:
+        The number of jobs jobstats answered.
+    """
+    output_lines = [line for line in stdout.splitlines() if line]
+    processed = min(len(output_lines), len(missing))
+    for (row_idx, _), payload in zip(
+        missing[:processed], output_lines[:processed], strict=True
+    ):
+        if payload not in ("None", "Short"):
+            rows[row_idx]["AdminComment"] = "JS1:" + payload
+    return processed
+
+
+def augment_with_jobstats(
+    rows: list[dict[str, str]],
+    *,
+    debug_cmd: Callable[[str], Any] | None = None,
+) -> list[dict[str, str]]:
+    """Fill missing AdminComment values using `jobstats -b`.
+
+    For rows whose ``AdminComment`` is absent or shorter than the minimum
+    threshold, this function calls ``jobstats <id1> <id2> … -b`` in a single
+    subprocess and injects the returned base64 payloads back as
+    ``JS1:<payload>``, which is the format expected by
+    :func:`~reportseff.job._parse_admin_comment_to_dict`.
+
+    The subprocess call is batched (one fork for all missing rows) to avoid
+    spawning one process per array-job task.  jobstats processes IDs in order
+    and prints each result before moving to the next, but exits at the first ID
+    it cannot look up.  On such a failure the output lines map positionally to
+    the *first K* input IDs, the failing ID is skipped, and the rest are retried
+    in a new call.
+
+    Args:
+        rows: sacct rows as returned by :meth:`SacctInquirer.get_db_output`.
+        debug_cmd: optional callable to receive a debug message.
+
+    Returns:
+        The same list with ``AdminComment`` updated in-place for matched rows.
+    """
+    missing = _rows_missing_admin_comment(rows)
+
+    if not missing:
+        return rows
+
+    if debug_cmd is not None:
+        debug_cmd(
+            f"jobstats fallback: fetching GPU metrics for "
+            f"{len(missing)} job(s) via `jobstats -b`"
+        )
+
+    jobstats_path = shutil.which("jobstats")
+    if jobstats_path is None:
+        return rows
+
+    while missing:
+        try:
+            proc = subprocess.run(  # noqa: S603
+                [jobstats_path, *(rawid for _, rawid in missing), "-b"],
+                capture_output=True,
+                encoding="utf8",
+                check=False,
+            )
+        except Exception:  # noqa: BLE001
+            # jobstats unavailable or crashed entirely — leave rows unchanged.
+            return rows
+
+        processed = _apply_jobstats_output(rows, missing, proc.stdout)
+
+        if proc.returncode == 0 or processed >= len(missing):
+            break
+
+        # jobstats exits on the first job it cannot look up, so the job at
+        # position `processed` failed: skip it and retry with the remainder.
+        if debug_cmd is not None:
+            debug_cmd(
+                f"jobstats fallback: lookup failed for job "
+                f"{missing[processed][1]}, retrying remaining jobs"
+            )
+        missing = missing[processed + 1 :]
+
+    return rows
 
 
 class BaseInquirer(ABC):
