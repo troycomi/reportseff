@@ -1981,6 +1981,34 @@ def test_summarize_tasks_flag_includes_per_task_rows(
 
 
 @pytest.mark.usefixtures("_mock_inquirer")
+def test_summarize_expands_pending_master_row(
+    mocker: MockerFixture, console_jobs: dict[str, str]
+) -> None:
+    """The pending master row counts every element in its range.
+
+    sacct reports unstarted array elements as a single summary row like
+    ``25867519_[26-319%15]``; the summary block must count all 294
+    pending elements instead of the single row.
+    """
+    mocker.patch("reportseff.console.which", return_value=True)
+    runner = CliRunner()
+    sub_result = mocker.MagicMock()
+    sub_result.returncode = 0
+    sub_result.stdout = console_jobs["25867519"]
+    mocker.patch("reportseff.db_inquirer.subprocess.run", return_value=sub_result)
+
+    result = runner.invoke(
+        console.cli,
+        ["summarize", "--format", _SUMMARIZE_FORMAT, "--no-color", "25867519"],
+    )
+
+    assert result.exit_code == 0
+    assert "Array 25867519" in result.output
+    assert "0/297 completed (0%)" in result.output
+    assert "PENDING 294" in result.output
+
+
+@pytest.mark.usefixtures("_mock_inquirer")
 def test_summarize_ascii_fallback(
     mocker: MockerFixture, console_jobs: dict[str, str]
 ) -> None:
