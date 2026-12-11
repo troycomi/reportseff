@@ -71,6 +71,13 @@ _EIGHTHS_V = "▁▂▃▄▅▆▇█"
 _NODE_RE = re.compile(r"^(?P<prefix>.*?)(?P<num>\d+)$")
 #: Regex for a bracketed hostlist token, e.g. ``somacpu[001-004,007]``.
 _HOSTLIST_RE = re.compile(r"^(?P<prefix>[^\[]+)\[(?P<ranges>[0-9,\-]+)\]$")
+#: Regex for an array master summary row, e.g. ``100_[2-3,7%10]``.  The
+#: optional ``%limit`` suffix is the array task throttling limit and does
+#: not affect the element count.
+_ARRAY_MASTER_RE = re.compile(
+    r"^(?P<base>\d+)_\[(?P<ranges>\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)"
+    r"(?:%\d+)?\]$"
+)
 
 
 @dataclass
@@ -213,6 +220,34 @@ def _elapsed_seconds(job: Job) -> int | None:
         return None
 
 
+def _array_element_count(jobid: str) -> int:
+    """Return the number of array elements a job row represents.
+
+    Rows like ``100_[2-5%10]`` are master summary rows standing in for
+    every element they cover: each element in the bracketed ranges is one
+    task.  Any other row -- a plain array element (``100_2``), a
+    non-array job (``100``) or a malformed id -- counts as a single task.
+
+    Args:
+        jobid: the job's ``jobid`` attribute
+
+    Returns:
+        The number of elements the row represents, 1 unless the row is a
+        bracketed array master summary row.
+    """
+    # fast path: only bracketed master rows need range parsing
+    if "[" not in jobid:
+        return 1
+    match = _ARRAY_MASTER_RE.match(jobid)
+    if not match:
+        return 1
+    count = 0
+    for part in match.group("ranges").split(","):
+        low, _, high = part.partition("-")
+        count += int(high) - int(low) + 1 if high else 1
+    return count
+
+
 def build_array_summary(
     base_id: str,
     tasks: list[Job],
@@ -229,16 +264,21 @@ def build_array_summary(
         An :class:`ArraySummary` with numeric statistics and compacted metadata.
         Efficiency-style metrics are computed over completed tasks only.
     """
+    # a pending master row stands in for every element in its range, so
+    # each task contributes the element count of its row to the totals;
+    # completed elements are always individual rows, so completed_tasks
+    # keeps counting rows
+    counts = [_array_element_count(job.jobid) for job in tasks]
     summary = ArraySummary(
         base_id=base_id,
-        total_tasks=len(tasks),
+        total_tasks=sum(counts),
         completed_tasks=sum(1 for job in tasks if job.state == "COMPLETED"),
     )
 
     # state counters
-    for job in tasks:
+    for job, count in zip(tasks, counts, strict=True):
         state = job.state or "UNKNOWN"
-        summary.state_counts[state] = summary.state_counts.get(state, 0) + 1
+        summary.state_counts[state] = summary.state_counts.get(state, 0) + count
 
     completed = [job for job in tasks if job.state == "COMPLETED"]
 

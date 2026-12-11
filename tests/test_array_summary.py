@@ -192,6 +192,64 @@ def test_build_summary_counts_and_completed() -> None:
     assert result.state_counts == {"COMPLETED": 2, "FAILED": 1, "RUNNING": 1}
 
 
+def test_build_summary_expands_pending_master_row() -> None:
+    """A pending master row counts one task per element in its range.
+
+    sacct reports unstarted array elements as a single summary row, e.g.
+    ``100_[2-5%10]``; the summary must count all four pending elements
+    instead of the single row.
+    """
+    tasks = [
+        _make_job("100_1", "COMPLETED"),
+        _make_job("100_[2-5%10]", "PENDING"),
+    ]
+    result = summ.build_array_summary("100", tasks, ["State"])
+    assert result.total_tasks == 5
+    assert result.completed_tasks == 1
+    assert result.state_counts == {"COMPLETED": 1, "PENDING": 4}
+
+
+def test_build_summary_expands_master_row_comma_ranges() -> None:
+    """Master rows with comma-separated ranges count every element.
+
+    ``100_[2-3,7]`` covers elements 2, 3 and 7 for a total of three
+    pending elements.
+    """
+    tasks = [
+        _make_job("100_[2-3,7]", "PENDING"),
+    ]
+    result = summ.build_array_summary("100", tasks, ["State"])
+    assert result.total_tasks == 3
+    assert result.state_counts == {"PENDING": 3}
+
+
+def test_build_summary_counts_plain_pending_task_as_one() -> None:
+    """A regular pending element row is still counted as a single task."""
+    tasks = [
+        _make_job("100_2", "PENDING"),
+    ]
+    result = summ.build_array_summary("100", tasks, ["State"])
+    assert result.total_tasks == 1
+    assert result.state_counts == {"PENDING": 1}
+
+
+def test_build_summary_malformed_master_row_counts_as_one() -> None:
+    """A bracketed row the range pattern cannot parse counts as one task.
+
+    Real sacct only emits well-formed master rows, but a job id sacct
+    might report in a future format -- or a malformed one -- must
+    degrade to a single task instead of raising or inventing a count,
+    the same graceful degradation :func:`expand_hostlist` applies to
+    ill-formed hostlist tokens.
+    """
+    tasks = [
+        _make_job("100_[a-b]", "PENDING"),
+    ]
+    result = summ.build_array_summary("100", tasks, ["State"])
+    assert result.total_tasks == 1
+    assert result.state_counts == {"PENDING": 1}
+
+
 def test_build_summary_metrics_completed_only() -> None:
     """Numeric metrics are aggregated over completed tasks only."""
     tasks = [
